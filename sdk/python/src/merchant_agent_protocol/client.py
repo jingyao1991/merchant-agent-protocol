@@ -246,9 +246,13 @@ def key_policy_violation(
     key_id = key.get("key_id")
     status = key.get("status")
     live = kind in LIVE_DOCUMENT_KINDS
-    if kind == "discovery" and key.get("use") is not None and key.get("use") != "discovery":
+    # Key-use split (cycle 23): absent use = all purposes; a published
+    # use restricts to exactly that class (lifecycle -> "event").
+    # Unknown/non-string use verifies nothing.
+    purpose = "event" if kind == "lifecycle" else kind
+    if "use" in key and key.get("use") != purpose:
         return (f"signing key {key_id} has use {key.get('use')!r} "
-                "and must not sign discovery")
+                f"and must not sign {kind}")
     if key.get("valid_from") is not None:
         valid_from = _parse_iso(key.get("valid_from"))
         signed0 = _parse_iso(signed_at)
@@ -682,6 +686,10 @@ def build_subscription_request(fields: Mapping[str, Any], keypair: Ed25519KeyPai
     fresh nonce + ``requested_at`` inside the signed body and returns it
     for the caller to POST to the discovery events subscriptions route,
     retaining the one-time management token from the 201 response.
+    ``fields`` SHOULD carry ``audience`` (the business domain from signed
+    discovery, cycle 23): inside the signed body it binds the
+    registration to that business so a captured body cannot replay at
+    another business/gateway tenant. Omitting it is legacy unbound.
     """
     body = {"scopes": ["events.read"], **dict(fields)}
     body["nonce"] = f"subnonce-{uuid.uuid4()}"
@@ -702,13 +710,28 @@ def build_grant_request(fields: Mapping[str, Any], keypair: Ed25519KeyPair,
     consent terms_hash is computed over the normalized exact terms and
     ``requested_at``/``consented_at`` are stamped inside the signed body.
     """
+    # Cycle 23: normalize expires_at to canonical ISO-millis Z before
+    # hashing/signing (businesses hash the normalized instant; an
+    # offset/no-millis spelling otherwise always failed consent).
+    raw_expiry = fields["expires_at"]
+    try:
+        expiry = datetime.fromisoformat(
+            str(raw_expiry).replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise MerchantAgentProtocolVerificationError(
+            f"grant expires_at is not a valid date-time: {raw_expiry!r}") from None
+    if expiry.tzinfo is None:
+        raise MerchantAgentProtocolVerificationError(
+            f"grant expires_at must carry a timezone: {raw_expiry!r}")
+    normalized_expiry = expiry.astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.") + f"{expiry.microsecond // 1000:03d}Z"
     terms = {
         "business": fields["business"], "grantor": fields["grantor"],
         "scopes": fields["scopes"],
         "capability_ids": fields.get("capability_ids") or [],
         "data_fields": fields.get("data_fields") or [],
         "spending_cap": fields.get("spending_cap"),
-        "purpose": fields["purpose"], "expires_at": fields["expires_at"],
+        "purpose": fields["purpose"], "expires_at": normalized_expiry,
     }
     now = _now_iso()
     body = {
@@ -730,12 +753,14 @@ def build_grant_request(fields: Mapping[str, Any], keypair: Ed25519KeyPair,
 
 
 def _is_loopback_host(hostname: Optional[str]) -> bool:
-    """Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1."""
+    """Exact loopback hosts only (cycle 23): localhost, 127.0.0.1, ::1.
+
+    *.localhost and other 127.0.0.0/8 spellings (incl. out-of-range
+    127.999.0.1, which urlparse does not normalize) get no http or
+    domain-binding exemption.
+    """
     host = (hostname or "").lower().rstrip(".")
-    if host == "localhost" or host.endswith(".localhost") or host == "::1":
-        return True
-    parts = host.split(".")
-    return len(parts) == 4 and parts[0] == "127" and all(p.isdigit() for p in parts)
+    return host in ("localhost", "127.0.0.1", "::1")
 
 
 def _origin(parsed: urllib.parse.ParseResult) -> tuple:
@@ -1072,7 +1097,7 @@ class MerchantAgentProtocolClient:
         violation = key_policy_violation(entry, body_ts, kind)
         if violation is not None:
             raise MerchantAgentProtocolVerificationError(f"{what}: {violation}")
-        if not verify_with_signing_key(doc, entry):
+        if not verify_with_signing_key(doc, entry, "event" if kind == "lifecycle" else kind):
             raise MerchantAgentProtocolVerificationError(f"{what}: signature does not verify")
 
     # -- lifecycle -----------------------------------------------------------
@@ -1087,7 +1112,11 @@ class MerchantAgentProtocolClient:
         # the verification policy (archival bounds, fail-closed
         # pending). Only the policy check decides usability, per
         # document kind. Duplicate key_ids are ambiguous -- reject.
-        if not _is_loopback_host(self._base.hostname):
+        # Domain binding (cycle 23): exemption is exact loopback AND
+        # environment:"test" only; production/undeclared claiming
+        # another domain from loopback is refused.
+        if not (_is_loopback_host(self._base.hostname)
+                and doc.get("environment") == "test"):
             raw_domain = (doc.get("business") or {}).get("domain") \
                 if isinstance(doc.get("business"), Mapping) else None
             try:
@@ -1124,9 +1153,10 @@ class MerchantAgentProtocolClient:
             prior = self._business_key_entries.get(key_id)
             if prior is not None and (
                     prior.get("public_key") != entry.get("public_key")
-                    or prior.get("algorithm") != entry.get("algorithm")):
+                    or prior.get("algorithm") != entry.get("algorithm")
+                    or prior.get("use") != entry.get("use")):
                 raise MerchantAgentProtocolVerificationError(
-                    f"signing key {key_id} changed its public key/algorithm "
+                    f"signing key {key_id} changed its public key/algorithm/use "
                     "on re-discovery; refusing an unannounced key substitution")
         self._business_key_entries = entries
         self._business_keys = {k: v["public_key"] for k, v in entries.items()}
@@ -1663,18 +1693,40 @@ class MerchantAgentProtocolClient:
             raise MerchantAgentProtocolVerificationError(
                 "status response is malformed or for a different receipt")
         if isinstance(status, Mapping):
+            # Cycle 23: required subject binding + hash-chain order
+            # (sequence strictly increasing, previous_event_hash links,
+            # no duplicate event_ids) — see TS SDK status().
+            prior_event_hash = None
+            prior_sequence = -1
+            seen_event_ids = set()
             for event in status.get("lifecycle_events") or []:
                 if isinstance(event, Mapping):
                     subject = event.get("subject") or {}
-                    if isinstance(subject, Mapping) and (
-                            (subject.get("receipt_id") is not None
-                             and subject.get("receipt_id") != receipt_id)
-                            or ((subject.get("business") or {}).get("domain") is not None
-                                and (subject.get("business") or {}).get("domain")
-                                != ((self.discovery or {}).get("business") or {}).get("domain"))):
+                    if not isinstance(subject, Mapping) or (
+                            subject.get("receipt_id") != receipt_id
+                            or (subject.get("business") or {}).get("domain")
+                            != ((self.discovery or {}).get("business") or {}).get("domain")):
                         raise MerchantAgentProtocolVerificationError(
                             f"lifecycle event {event.get('event_type')} subject "
                             "does not match this receipt/business")
+                    sequence = event.get("sequence")
+                    if (not isinstance(event.get("event_id"), str)
+                            or not event.get("event_id")
+                            or event.get("event_id") in seen_event_ids
+                            or not isinstance(sequence, int)
+                            or isinstance(sequence, bool)
+                            or sequence <= prior_sequence
+                            or (prior_event_hash is not None
+                                and not hashes_equal(
+                                    event.get("previous_event_hash"),
+                                    prior_event_hash))):
+                        raise MerchantAgentProtocolVerificationError(
+                            f"lifecycle event {event.get('event_type')} breaks "
+                            "the receipt event chain "
+                            "(id/sequence/previous_event_hash)")
+                    seen_event_ids.add(event["event_id"])
+                    prior_sequence = sequence
+                    prior_event_hash = event.get("event_hash")
                     unsigned_event = {k: v for k, v in event.items()
                                       if k not in ("signature", "event_hash")}
                     if not hashes_equal(event.get("event_hash"),

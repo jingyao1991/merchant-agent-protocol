@@ -90,6 +90,13 @@ export declare function quoteTermsViolation(quote: Quote): string | null;
  * rewriting `signature.signed_at` — after ±5 minutes it is dead.
  */
 export interface SubscriptionRequestInput {
+    /**
+     * Business domain from signed discovery (cycle 23). Strongly
+     * recommended: inside the signed body it binds the registration to
+     * that business, so a captured body cannot replay at another
+     * business/gateway tenant. Omitting it is the legacy unbound form.
+     */
+    audience?: string;
     endpoint: string;
     event_types: string[];
     scopes?: string[];

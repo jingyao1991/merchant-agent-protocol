@@ -255,6 +255,7 @@ def test_endpoint_containment():
             {
                 "merchant_agent_protocol_version": "0.1",
                 "protocol_versions": ["0.1"],
+                "environment": "test",
                 "business": {"legal_name": "Containment Test LLC", "domain": "shop.example"},
                 "signing_keys": [biz_key.signing_key("biz-containment-1")],
                 "endpoints": {"capabilities": capabilities, "actions": actions},
@@ -440,6 +441,7 @@ def test_version_negotiation():
             {
                 "merchant_agent_protocol_version": preferred,
                 "protocol_versions": versions,
+                "environment": "test",
                 "business": {"legal_name": "Version Test LLC", "domain": "shop.example"},
                 "signing_keys": [biz_key.signing_key("biz-version-1")],
                 "endpoints": {

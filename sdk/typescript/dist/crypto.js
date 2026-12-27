@@ -266,7 +266,12 @@ export const verifyDocument = verify;
  * algorithm must both match the document's signature, so the key is
  * used exactly as published. Returns false on any mismatch.
  */
-export function verifyWithSigningKey(doc, key) {
+export function verifyWithSigningKey(doc, key, use) {
+    // Key-use split (cycle 23): a key published with `use` verifies only
+    // that document class; omitting the purpose fails closed. Absent
+    // `use` means all purposes.
+    if (key.use !== undefined && key.use !== use)
+        return false;
     const sig = doc.signature;
     if (!sig || sig.key_id !== key.key_id || sig.algorithm !== key.algorithm)
         return false;

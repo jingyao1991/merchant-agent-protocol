@@ -259,8 +259,9 @@ function normalizeSlot(slot: string): string {
   return at < 0 ? slot : slotKey(slot.slice(0, at), slot.slice(at + 1));
 }
 const cancellations = new Map<string, Doc>(); // receipt_id -> cancellation receipt
-// Cycle 22: one open dispute per receipt, idempotent by key (in-memory;
-// a restart forgets it — see KNOWN-ISSUES residual via coordinator).
+// Cycle 22/23: one open dispute per receipt, idempotent by key, persisted
+// as a dispute_opened state record (+ snapshot) so a restart neither
+// forgets the open dispute nor mints a second dispute_id for it.
 const disputes = new Map<string, { idempotency_key: string; bundle: Doc }>();
 const eventsByReceipt = new Map<string, Doc[]>(); // receipt_id -> lifecycle events
 const eventsByQuote = new Map<string, Doc[]>(); // quote_id -> quote.expired events
@@ -294,6 +295,7 @@ interface SubscriptionRecord {
   subscription_secret: string | null;
   nonce: string; // registration replay protection, persisted with the sub
   agent_key: { algorithm: SigningAlgorithm; key_id: string; public_key: string };
+  audience?: string | null; // cycle 23: signed business-domain binding (null = legacy unbound)
   grant_id?: string | null; // standing grant this subscription is bound to
   grant_revoked_at?: string | null; // set when the revocation cascade stops it
 }
@@ -397,9 +399,10 @@ type StateRecord =
       events: Doc[];
     }
   | { type: "cancellation_completed"; receipt_id: string; cancellation: Doc; slot: string; event: Doc; events?: Doc[] }
+  | { type: "dispute_opened"; receipt_id: string; idempotency_key: string; bundle: Doc }
   | { type: "subscription_upsert"; subscription: SubscriptionRecord }
   | { type: "quote_expired"; quote_id: string; event: Doc }
-  | { type: "subscription_cancelled"; subscription: SubscriptionRecord; event: Doc }
+  | { type: "subscription_cancelled"; subscription: SubscriptionRecord; event: Doc; deliveries?: DeliveryRecord[] }
   | { type: "delivery_upsert"; delivery: DeliveryRecord }
   | { type: "grant_issued"; grant: GrantRecord; events: Doc[] }
   | {
@@ -494,6 +497,19 @@ function recordGrantEvents(raw: Record<string, unknown>, grantId: string, where:
 }
 
 
+/** Validate one persisted dispute entry (log record or snapshot pair). */
+function disputeRecord(value: unknown, receiptId: string, where: string):
+    { idempotency_key: string; bundle: Doc } {
+  if (!isRecordObject(value) || typeof value.idempotency_key !== "string" ||
+      !value.idempotency_key || !isRecordObject(value.bundle) ||
+      typeof value.bundle.dispute_id !== "string" || !value.bundle.dispute_id ||
+      value.bundle.receipt_id !== receiptId || value.bundle.status !== "opened" ||
+      typeof value.bundle.opened_at !== "string") {
+    throw new Error(`${where}: malformed dispute entry for receipt ${receiptId}`);
+  }
+  return structuredClone(value) as { idempotency_key: string; bundle: Doc };
+}
+
 // --- Cycle-5 snapshot records ---------------------------------------------
 // A snapshot captures the FULL durable state at a record boundary: every
 // map/set above plus eventSequence and a copy of the meta (signing key)
@@ -524,6 +540,7 @@ function buildSnapshotRecord(meta: MetaRecord): StateRecord {
     idempotency: [...idempotency.entries()],
     booked_slots: [...bookedSlots],
     cancellations: [...cancellations.entries()],
+    disputes: [...disputes.entries()],
     events_by_receipt: [...eventsByReceipt.entries()],
     subscriptions: [...subscriptions.entries()],
     deliveries: [...deliveries.entries()],
@@ -660,6 +677,13 @@ function applySnapshot(raw: Record<string, unknown>, where: string): void {
     }
     newCancellations.set(key, structuredClone(value) as Doc);
   }
+  // Optional for snapshots written before cycle 23 persisted disputes.
+  const newDisputes = new Map<string, { idempotency_key: string; bundle: Doc }>();
+  if (state.disputes !== undefined) {
+    for (const [key, value] of snapshotEntries(state, "disputes", where)) {
+      newDisputes.set(key, disputeRecord(value, key, where));
+    }
+  }
   const sequences = new Set<number>();
   const newEventsByReceipt = snapshotEventMap(state, "events_by_receipt", where, sequences, eventSeq as number);
   const newGrantEvents = snapshotEventMap(state, "grant_events", where, sequences, eventSeq as number);
@@ -679,7 +703,9 @@ function applySnapshot(raw: Record<string, unknown>, where: string): void {
         typeof sub.endpoint !== "string" || !Array.isArray(sub.event_types) ||
         !Array.isArray(sub.scopes) || !isRecordObject(sub.subscriber) ||
         typeof sub.expires_at !== "string" || typeof sub.management_token_hash !== "string" ||
-        typeof sub.nonce !== "string" || !isRecordObject(sub.agent_key)) {
+        typeof sub.nonce !== "string" || !isRecordObject(sub.agent_key) ||
+        !(sub.audience === undefined || sub.audience === null ||
+          sub.audience === BUSINESS_DOMAIN)) {
       throw new Error(`${where}: corrupt snapshot: malformed subscription ${key}`);
     }
     newSubscriptions.set(key, structuredClone(sub));
@@ -741,6 +767,7 @@ function applySnapshot(raw: Record<string, unknown>, where: string): void {
   replace(idempotency, newIdempotency);
   replaceSet(bookedSlots, newBookedSlots);
   replace(cancellations, newCancellations);
+  replace(disputes, newDisputes);
   replace(eventsByReceipt, newEventsByReceipt);
   replace(subscriptions, newSubscriptions);
   replace(deliveries, newDeliveries);
@@ -850,6 +877,15 @@ function applyRecord(raw: unknown, where: string): void {
       for (const e of cancelEvents) applyEvent(e, receiptId, where);
       return;
     }
+    case "dispute_opened": {
+      const receiptId = recordField(raw, "receipt_id", where);
+      if (!receipts.has(receiptId) || disputes.has(receiptId)) {
+        throw new Error(`${where}: dispute_opened for unknown/already-disputed receipt ${receiptId}`);
+      }
+      disputes.set(receiptId, disputeRecord(
+        { idempotency_key: raw.idempotency_key, bundle: raw.bundle }, receiptId, where));
+      return;
+    }
     case "subscription_upsert": {
       // Snapshot upsert: registration (pending), activation / challenge
       // failure, renewal, and the delete tombstone are successive
@@ -861,6 +897,8 @@ function applyRecord(raw: unknown, where: string): void {
           !Array.isArray(sub.scopes) || !isRecordObject(sub.subscriber) ||
           typeof sub.expires_at !== "string" || typeof sub.management_token_hash !== "string" ||
           typeof sub.nonce !== "string" || !isRecordObject(sub.agent_key) ||
+          !(sub.audience === undefined || sub.audience === null ||
+            sub.audience === BUSINESS_DOMAIN) ||
           !(sub.grant_id === undefined || sub.grant_id === null || typeof sub.grant_id === "string") ||
           !(sub.grant_revoked_at === undefined || sub.grant_revoked_at === null ||
             typeof sub.grant_revoked_at === "string")) {
@@ -997,12 +1035,26 @@ function applyRecord(raw: unknown, where: string): void {
           !Array.isArray(sub.scopes) || !isRecordObject(sub.subscriber) ||
           typeof sub.expires_at !== "string" || typeof sub.management_token_hash !== "string" ||
           typeof sub.nonce !== "string" || !isRecordObject(sub.agent_key) ||
+          !(sub.audience === undefined || sub.audience === null ||
+            sub.audience === BUSINESS_DOMAIN) ||
           event.event_type !== "subscription.cancelled" ||
           subject?.subscription_id !== sub.subscription_id ||
           eventsBySubscription.has(sub.subscription_id)) {
         throw new Error(`${where}: malformed subscription_cancelled record`);
       }
+      // Cycle 23: pending deliveries cancelled in the same record
+      // (gateway cycle-22 parity; absent in pre-cycle-23 records).
+      const cancelledDeliveries = (raw as Record<string, unknown>).deliveries ?? [];
+      if (!Array.isArray(cancelledDeliveries) || cancelledDeliveries.some((d) =>
+          !isRecordObject(d) || typeof d.delivery_id !== "string" ||
+          d.subscription_id !== sub.subscription_id || d.status !== "cancelled")) {
+        throw new Error(`${where}: malformed subscription_cancelled deliveries`);
+      }
       subscriptions.set(sub.subscription_id, structuredClone(sub));
+      for (const delivery of cancelledDeliveries as DeliveryRecord[]) {
+        deliveries.set(delivery.delivery_id, structuredClone(delivery));
+        deliveryKeys.add(`${delivery.subscription_id}:${delivery.event_id}`);
+      }
       applySubjectEvent(eventsBySubscription, sub.subscription_id, event, where);
       return;
     }
@@ -1189,6 +1241,7 @@ function openStateStore(file: string): { store: StateStore; metaKey: KeyPair | n
       // would strand users; new commitments are what stop.
       const safetyRecord = record.type === "meta" ||
         record.type === "cancellation_completed" ||
+        record.type === "dispute_opened" ||
         record.type === "grant_revoked" ||
         record.type === "delivery_upsert" ||
         record.type === "quote_expired" ||
@@ -3126,7 +3179,7 @@ function discoveryDoc(): Doc {
         domain: BUSINESS_DOMAIN,
         service_areas: ["US-CA"],
       },
-      signing_keys: publicSigningKeys(keySet.keys, "discovery"),
+      signing_keys: publicSigningKeys(keySet.keys),
       endpoints: {
         capabilities: `${PUBLIC_ORIGIN}/merchant-agent-protocol/capabilities`,
         actions: `${PUBLIC_ORIGIN}/merchant-agent-protocol/actions`,
@@ -3967,7 +4020,13 @@ async function handleRevokeGrant(req: IncomingMessage, res: ServerResponse, id: 
 // rides in extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]
 // .agent_signing_key and signature verifies over the canonical body minus
 // signature, signed requested_at within ±5 minutes (cycle 21;
-// signature.signed_at advisory only), nonce replay-rejected. The
+// signature.signed_at advisory only), nonce replay-rejected. Cycle 23:
+// the signed body SHOULD carry audience = this business's domain (from
+// signed discovery, as in quote_request); a present audience naming any
+// other business is refused, so a bound registration captured here
+// cannot replay at another business. Absent audience is the legacy
+// unbound form, accepted for backward compatibility and stored as null.
+// The
 // endpoint is challenge-verified synchronously (signed
 // business.subscription_challenge event, nonce echo) before activation, so
 // events can never be sprayed at a third-party URL. Delivery is
@@ -3978,7 +4037,7 @@ async function handleRevokeGrant(req: IncomingMessage, res: ServerResponse, id: 
 // grant scoping of §4.1 in this guest-flow reference profile.
 const SUBSCRIPTION_FIELDS = new Set([
   "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
-  "expires_at", "subscription_secret", "nonce", "requested_at", "signature", "extensions",
+  "expires_at", "subscription_secret", "nonce", "requested_at", "audience", "signature", "extensions",
   "grant_id", "protocol_version",
 ]);
 const SUBSCRIPTION_SCOPES = new Set(["events.read", "receipts.read"]);
@@ -4354,6 +4413,7 @@ function publicSubscription(sub: SubscriptionRecord): Record<string, unknown> {
     activated_at: sub.activated_at,
     signing_kid: sub.signing_kid,
     grant_id: sub.grant_id ?? null,
+    audience: sub.audience ?? null,
     ...(sub.grant_revoked_at ? { grant_revoked_at: sub.grant_revoked_at } : {}),
     delivery_counts: counts,
   };
@@ -4588,9 +4648,10 @@ async function handleCreateSubscription(req: IncomingMessage, res: ServerRespons
       typeof signature.value !== "string" || !signature.value ||
       typeof signature.signed_at !== "string" ||
       !Number.isFinite(requestedAt) || Math.abs(now - requestedAt) > 5 * 60_000 ||
+      !(body.audience === undefined || body.audience === BUSINESS_DOMAIN) ||
       !verifyDoc(body, agentKeyRaw)) {
     return reject(problem(403, "consent", "invalid_subscription_signature",
-      "Subscription signature does not verify against the agent signing key, or signed requested_at is missing/outside ±5 minutes (signature.signed_at is advisory only)."));
+      "Subscription signature does not verify against the agent signing key, signed requested_at is missing/outside ±5 minutes (signature.signed_at is advisory only), or signed audience names another business."));
   }
   const agentKey = {
     algorithm: agentKeyRaw.algorithm as SigningAlgorithm,
@@ -4616,6 +4677,7 @@ async function handleCreateSubscription(req: IncomingMessage, res: ServerRespons
       subject_filter: subjectFilter, subscriber, expires_at: expiresAt,
       created_at: new Date(now).toISOString(), activated_at: null, signing_kid: key.key_id,
       management_token_hash: "", subscription_secret: null, nonce: body.nonce, agent_key: agentKey,
+      audience: typeof body.audience === "string" ? body.audience : null,
       grant_id: grantId,
     };
     if (subjectFilter.receipt_ids.some((receiptId) => !subscriptionOwnsReceipt(probe, receiptId))) {
@@ -4661,6 +4723,7 @@ async function handleCreateSubscription(req: IncomingMessage, res: ServerRespons
     subscription_secret: subscriptionSecret,
     nonce: body.nonce,
     agent_key: agentKey,
+    audience: typeof body.audience === "string" ? body.audience : null,
     grant_id: grantId,
   };
   // Persist pending BEFORE the challenge: a crash mid-challenge leaves a
@@ -4706,6 +4769,7 @@ async function handleCreateSubscription(req: IncomingMessage, res: ServerRespons
     expires_at: active.expires_at,
     signing_kid: active.signing_kid,
     grant_id: active.grant_id ?? null,
+    audience: active.audience ?? null,
     management_token: managementToken,
   });
 }
@@ -4829,10 +4893,18 @@ function handleDeleteSubscription(req: IncomingMessage, res: ServerResponse, id:
   if (sub.status !== "deleted") {
     const effectiveAt = new Date().toISOString();
     const event = buildSubscriptionCancelledEvent(sub, "subscriber", effectiveAt, eventSequence);
+    // Cycle 23: pending deliveries cancel in the same atomic record
+    // (grant-cascade/gateway parity) — timers alone left them
+    // "pending" forever in delivery_counts and retained state.
+    const cancelledDeliveries = [...deliveries.values()]
+      .filter((d) => d.subscription_id === id && d.status === "pending")
+      .map((d) => ({ ...d, status: "cancelled" as const, next_attempt_at: null,
+        last_error: "subscription_deleted", updated_at: effectiveAt }));
     // Tombstone + subscription.cancelled in one atomic record.
     commit({
       type: "subscription_cancelled",
       subscription: { ...sub, status: "deleted" }, event,
+      deliveries: cancelledDeliveries,
     });
     cancelDeliveryTimersForSubscription(id);
     // Delivered to the owner's other live subscriptions, never the ended one.
@@ -5035,6 +5107,11 @@ async function attemptDelivery(deliveryId: string): Promise<void> {
   } finally {
     deliveriesInFlight.delete(deliveryId);
   }
+  // Cycle 23: a delete/revoke cascade landing mid-attempt replaced
+  // this delivery with a cancelled snapshot; that record is
+  // authoritative and must not be overwritten by this outcome
+  // (which would resurrect it as delivered/pending-forever).
+  if (deliveries.get(deliveryId)?.status !== "pending") return;
   const attempts = delivery.attempts + 1;
   const now = new Date();
   if (!failure) {
@@ -5646,11 +5723,11 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
   const quote = quotes.get(String(receipt.quote_id));
   const approval = approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
-  if (ownership.nonceKey) {
-    receiptRequestNonces.set(ownership.nonceKey,
-      { action: "dispute", receipt_id: String(receipt.receipt_id) });
-  }
   if (existingDispute) {
+    if (ownership.nonceKey) {
+      receiptRequestNonces.set(ownership.nonceKey,
+        { action: "dispute", receipt_id: String(receipt.receipt_id) });
+    }
     if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
     return fail(res, 409, "validation", "dispute_already_open",
       "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
@@ -5693,7 +5770,15 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
       payment_references: [String(((receipt.references ?? {}) as Record<string, unknown>).payment_reference ?? "")].filter(Boolean),
     },
   } as Doc;
-  disputes.set(String(receipt.receipt_id), { idempotency_key: disputeKey, bundle });
+  // Persist before answering (cycle 23): a failed append is a 500 with
+  // no dispute opened and the ownership nonce unburned, so the signed
+  // request may retry; success means the open dispute survives restart.
+  commit({ type: "dispute_opened", receipt_id: String(receipt.receipt_id),
+    idempotency_key: disputeKey, bundle });
+  if (ownership.nonceKey) {
+    receiptRequestNonces.set(ownership.nonceKey,
+      { action: "dispute", receipt_id: String(receipt.receipt_id) });
+  }
   send(res, 201, bundle);
 }
 
@@ -5786,6 +5871,7 @@ function sweepState(force = false): void {
     if (!Number.isFinite(issuedMs) || now - issuedMs <= RECEIPT_RETENTION_MS) continue;
     receipts.delete(receiptId);
     cancellations.delete(receiptId);
+    disputes.delete(receiptId); // dispute evidence dies with its receipt
     eventsByReceipt.delete(receiptId);
     for (const [key, entry] of idempotency) {
       if (entry.receipt_id === receiptId) idempotency.delete(key);
@@ -5795,6 +5881,9 @@ function sweepState(force = false): void {
     const at = slot.lastIndexOf("@");
     const slotMs = at < 0 ? NaN : Date.parse(slot.slice(at + 1));
     if (Number.isFinite(slotMs) && now - slotMs > RECEIPT_RETENTION_MS) bookedSlots.delete(slot);
+  }
+  for (const receiptId of disputes.keys()) {
+    if (!receipts.has(receiptId)) disputes.delete(receiptId); // orphan bound
   }
   const receiptApprovalIds = new Set(
     [...receipts.values()].map((r) => String(r.approval_id)));
@@ -5806,6 +5895,14 @@ function sweepState(force = false): void {
     const receiptGone = consumed && !receiptApprovalIds.has(approvalId);
     if (!receiptGone && (consumed || !Number.isFinite(expiresMs) ||
         now - expiresMs <= APPROVAL_RETENTION_MS)) continue;
+    // Cycle 23: a consumed approval bound to a still-active grant is
+    // the grant's spent-cap accounting record; evicting it when the
+    // receipt retention lapses would reset spent_minor and let the
+    // grant overspend its cumulative cap. Retain until grant expiry.
+    if (consumed && typeof approval.grant_id === "string") {
+      const grant = grants.get(approval.grant_id);
+      if (grant && grant.status === "active" && Date.parse(grant.expires_at) > now) continue;
+    }
     approvals.delete(approvalId);
     approvalNonces.delete(String(approval.nonce));
     if (approvalByQuote.get(String(approval.quote_id)) === approvalId) {
@@ -5813,10 +5910,10 @@ function sweepState(force = false): void {
     }
     consumedApprovals.delete(approvalId);
     invalidatedApprovals.delete(approvalId);
-    const payment = approval.payment_authorization as Record<string, unknown> | undefined;
-    if (typeof payment?.authorization_id === "string") {
-      voidedPaymentAuthorizations.delete(payment.authorization_id);
-    }
+    // Cycle 23: voided authorization ids are refused permanently
+    // (GRANTS §3); deleting the void with the swept approval made a
+    // voided id reusable after APPROVAL_RETENTION_MS (and compaction
+    // then persisted the loss). The void set is retained.
   }
   // Quotes: expired past grace with no retained approval and not executed
   // (executed quotes go once their receipt/approval are gone).

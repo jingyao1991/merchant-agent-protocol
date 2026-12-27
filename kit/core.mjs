@@ -100,13 +100,15 @@ export function generateEd25519KeyPair() {
 // algorithm bound to the entry, strict unpadded base64url, DER-form
 // ES256 / PSS-as-RS256 refused, presented status must be "active" when
 // present. Returns false, never throws, on any defect.
-export function verifySignedDocument(obj, key) {
-  return verifyWithSigningKey(obj, key);
+export function verifySignedDocument(obj, key, opts = {}) {
+  return verifyWithSigningKey(obj, key, opts);
 }
 // Verify a signed document against a published signing_keys set
 // (business discovery/quote live, receipt/event archival). Exactly one
 // entry may carry the signature's key_id; algorithm/status policy per
-// identity/verify.mjs. Never throws.
+// identity/verify.mjs. Pass opts.use ("discovery"|"quote"|"receipt"|
+// "event"|"grant"): a key published with a different `use` (or any
+// `use` when opts.use is omitted) never verifies (cycle 23). Never throws.
 export function verifyAgainstSigningKeys(obj, keys, opts = {}) {
   return verifyDocument(obj, keys, opts);
 }

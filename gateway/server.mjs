@@ -464,7 +464,7 @@ function keyFromPrivate(keyId, privateKey, meta = {}) {
   const publicKey = createPublicKey(privateKey);
   return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
     status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
-    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason, use: meta.use };
 }
 function parsePrivateKey(material, label) {
   const text = String(material).replace(/\\n/g, "\n").trim();
@@ -481,6 +481,7 @@ function serializeKeys(keys) {
     ...(k.valid_until ? { valid_until: k.valid_until } : {}),
     ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
     ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+    ...(k.use ? { use: k.use } : {}),
   })) };
 }
 function writeKeyFile(file, data) {
@@ -502,10 +503,21 @@ function keysFromEntries(entries, label) {
     }
     if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
     return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
-      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason, use: e.use };
   });
+  for (const k of keys) {
+    if (k.use !== undefined && !["discovery", "quote", "receipt", "event", "grant"].includes(k.use)) {
+      throw new Error(`${label}: key ${k.key_id} has unknown use ${JSON.stringify(k.use)}`);
+    }
+  }
   const actives = keys.filter((k) => k.status === "active");
   if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  // Single-signer server (cycle 23): active key signs every document
+  // class, so a purpose-restricted active key is refused rather than
+  // published widened to all uses.
+  if (actives[0].use !== undefined) {
+    throw new Error(`${label}: active key ${actives[0].key_id} is restricted to use:${actives[0].use} but this server signs every document class with its single active key; remove use (all purposes) or deploy split signers`);
+  }
   return keys;
 }
 function loadKeySet({ file, privateKeyPem, keyId, label }) {
@@ -531,8 +543,10 @@ function loadKeySet({ file, privateKeyPem, keyId, label }) {
   const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
   return { keys, active: keys[0], source: "ephemeral" };
 }
-const publicSigningKeys = (keys, use) => keys.map((k) => ({
-  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(use ? { use } : {}), status: k.status,
+// Publish each key's own `use` (cycle 23): absent = all purposes.
+// Never relabel the single all-purpose signer use:"discovery".
+const publicSigningKeys = (keys) => keys.map((k) => ({
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(k.use ? { use: k.use } : {}), status: k.status,
   ...(k.valid_from ? { valid_from: k.valid_from } : {}), ...(k.valid_until ? { valid_until: k.valid_until } : {}),
   ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}), ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
 }));
@@ -717,7 +731,7 @@ function buildTenant(config, keys, delegation) {
     receipts: new Map(),
     orders: new Map(),
     cancellations: new Map(),
-    disputes: new Map(), // Cycle 22: receipt_id -> {idempotency_key, bundle}
+    disputes: new Map(), // Cycle 22/23: receipt_id -> {idempotency_key, bundle} (persisted)
     idempotency: new Map(),
     eventsByReceipt: new Map(),
     eventSequence: 0,
@@ -874,6 +888,7 @@ function serializeTenantSnapshot(t) {
     receipts: [...t.receipts.entries()],
     orders: [...t.orders.entries()],
     cancellations: [...t.cancellations.entries()],
+    disputes: [...(t.disputes ?? new Map()).entries()],
     idempotency: [...t.idempotency.entries()],
     events_by_receipt: [...t.eventsByReceipt.entries()],
     webhook_log: cloneJson(t.webhookLog),
@@ -1015,6 +1030,19 @@ function validateTenantSnapshot(ts) {
       throw bad("cancellations entries must carry receipt_id");
     }
   }
+  // Optional for snapshots written before cycle 23 persisted disputes.
+  if (ts.disputes !== undefined) {
+    for (const [receiptId, entry] of snapshotEntries(ts, "disputes", where)) {
+      const b = entry?.bundle;
+      if (!isPlainObject(entry) || typeof entry.idempotency_key !== "string" ||
+          !entry.idempotency_key || !isPlainObject(b) ||
+          typeof b.dispute_id !== "string" || !b.dispute_id ||
+          b.receipt_id !== receiptId || b.status !== "opened" ||
+          typeof b.opened_at !== "string") {
+        throw bad("disputes entries must carry idempotency_key + opened bundle for the receipt");
+      }
+    }
+  }
   for (const [, entry] of snapshotEntries(ts, "idempotency", where)) {
     if (!isPlainObject(entry) || typeof entry.payload_hash !== "string" || !entry.payload_hash ||
         typeof entry.receipt_id !== "string" || !entry.receipt_id) {
@@ -1131,6 +1159,7 @@ function applySnapshotRecord(record) {
     fill(t.receipts, "receipts");
     fill(t.orders, "orders");
     fill(t.cancellations, "cancellations");
+    if (ts.disputes !== undefined) fill(t.disputes, "disputes");
     for (const [key, value] of ts.idempotency) {
       const receipt = t.receipts.get(value.receipt_id);
       t.idempotency.set(
@@ -1280,7 +1309,7 @@ function persistState(record) {
   // outcomes, tenant suspend/key change) still append; new commitments
   // (onboard, quote, approval, execution, subscription, grant) stop.
   const safetyRecord = [
-    "cancellation_completed", "grant_revoked", "event_subscription_deleted",
+    "cancellation_completed", "dispute_opened", "grant_revoked", "event_subscription_deleted",
     "quote_expired", "subscription_cancelled",
     "event_subscription_delivery_created", "event_subscription_delivery_outcome",
     "webhook_delivery", "tenant_status_changed", "tenant_keys_changed",
@@ -1471,6 +1500,20 @@ function applyStateRecord(record) {
       applyEvents(t, record.receipt_id, record.events);
       if (record.webhook_entry) t.webhookLog.push(record.webhook_entry);
       break;
+    }
+    case "dispute_opened": {
+      const b = record.bundle;
+      if (typeof record.receipt_id !== "string" || !t.receipts.has(record.receipt_id) ||
+          (t.disputes ??= new Map()).has(record.receipt_id) ||
+          typeof record.idempotency_key !== "string" || !record.idempotency_key ||
+          !isPlainObject(b) || typeof b.dispute_id !== "string" || !b.dispute_id ||
+          b.receipt_id !== record.receipt_id || b.status !== "opened" ||
+          typeof b.opened_at !== "string") {
+        throw new Error(`corrupt state file: dispute_opened for unknown/already-disputed receipt ${record.receipt_id} (${t.domain})`);
+      }
+      t.disputes.set(record.receipt_id,
+        { idempotency_key: record.idempotency_key, bundle: cloneJson(b) });
+      return;
     }
     case "webhook_delivery": {
       const entry = t.webhookLog.find((e) => e.event_id === record.event_id);
@@ -2057,7 +2100,7 @@ function redriveWebhook(t, entry) {
 // delegated private keys — protect it like a secret).
 const SUBSCRIPTION_FIELDS = new Set([
   "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
-  "expires_at", "subscription_secret", "nonce", "requested_at", "signature", "extensions",
+  "expires_at", "subscription_secret", "nonce", "requested_at", "audience", "signature", "extensions",
   "grant_id", "protocol_version",
 ]);
 const SUBSCRIPTION_SCOPES = new Set(["events.read", "receipts.read"]);
@@ -2069,11 +2112,11 @@ const SUBSCRIPTION_STATUSES = new Set(["pending", "active", "challenge_failed", 
 const DELIVERY_STATUSES = new Set(["pending", "delivered", "dead_letter", "cancelled"]);
 const subscriptionTimers = new Map(); // `${domain}:${subscription_id}:${event_id}` -> Timeout
 const subscriptionInFlight = new Set();
-// In-flight registration nonces, gateway-wide (cycle 22): the signed
-// registration body carries no audience/business binding, so a nonce
-// burned at one tenant must burn at every tenant on this gateway or a
-// captured body replays verbatim cross-tenant and returns that
-// tenant's management token to the replayer. Persisted burns are the
+// In-flight registration nonces, gateway-wide (cycle 22): a legacy
+// registration body without the cycle-23 signed audience binding could
+// replay verbatim cross-tenant and return that tenant's management
+// token to the replayer, so a nonce burned at one tenant must burn at
+// every tenant on this gateway. Persisted burns are the
 // subscription records themselves (scanned across tenants); this set
 // only closes the concurrent-registration race.
 const subscriptionNonceReservations = new Set();
@@ -2105,6 +2148,7 @@ function publicSubscriptionView(t, sub) {
     event_types: [...sub.event_types],
     scopes: [...sub.scopes],
     subject_filter: sub.subject_filter ? cloneJson(sub.subject_filter) : null,
+    audience: sub.audience ?? null,
     subscriber: { ...sub.subscriber },
     grant_id: sub.grant_id ?? null,
     expires_at: sub.expires_at,
@@ -2126,6 +2170,8 @@ function validateSubscriptionSnapshot(record) {
       !SUBSCRIPTION_STATUSES.has(sub.status) || typeof sub.endpoint !== "string" ||
       typeof sub.nonce !== "string" || !isPlainObject(sub.subscriber) ||
       !Array.isArray(sub.event_types) || !Array.isArray(sub.scopes) ||
+      !(sub.audience === undefined || sub.audience === null ||
+        sub.audience === record.domain) ||
       typeof sub.expires_at !== "string" || typeof sub.created_at !== "string") {
     throw new Error(`corrupt state record for ${record.domain}: bad event subscription`);
   }
@@ -2554,11 +2600,13 @@ async function handleCreateEventSubscription(t, req, res) {
       typeof signature.value !== "string" || !signature.value ||
       typeof body.signature?.signed_at !== "string" ||
       !Number.isFinite(requestedAt) || Math.abs(Date.now() - requestedAt) > 5 * 60_000 ||
+      !(body.audience === undefined || body.audience === t.domain) ||
       !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_subscription_signature",
       "Subscription signature does not verify against the agent signing key " +
       "(extensions[\"io.github.jingyao1991.merchant-agent-protocol.reference\"].agent_signing_key), " +
-      "or signed requested_at is missing/outside ±5 minutes (signature.signed_at is advisory only).");
+      "signed requested_at is missing/outside ±5 minutes (signature.signed_at is advisory only), " +
+      "or signed audience names another business.");
   }
   if (typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
     return fail(res, 400, "validation", "invalid_nonce",
@@ -2566,9 +2614,10 @@ async function handleCreateEventSubscription(t, req, res) {
   }
   // Replay protection gateway-wide (cycle 22), persisted via the
   // subscription snapshot (pending/challenge_failed/deleted
-  // subscriptions still burn their nonce, at every tenant: the signed
-  // body has no audience binding, so per-tenant burns allowed a
-  // captured registration to replay cross-tenant). The in-memory
+  // subscriptions still burn their nonce, at every tenant: a legacy
+  // body without signed audience could otherwise replay cross-tenant;
+  // cycle-23 bound bodies are refused above at any other tenant). The
+  // in-memory
   // reservation closes the concurrent-registration race across the
   // async endpoint validation + challenge; it is released if
   // validation fails before anything is persisted, so a corrected
@@ -2679,6 +2728,7 @@ async function handleCreateEventSubscription(t, req, res) {
         platform: subscriber.platform,
       },
       grant_id: grantId,
+      audience: typeof body.audience === "string" ? body.audience : null,
       agent_signing_key: {
         algorithm: agentKey.algorithm, key_id: agentKey.key_id, public_key: agentKey.public_key,
       },
@@ -2755,6 +2805,7 @@ async function handleCreateEventSubscription(t, req, res) {
       event_types: [...activated.event_types],
       scopes: [...activated.scopes],
       subject_filter: activated.subject_filter ? cloneJson(activated.subject_filter) : null,
+      audience: activated.audience ?? null,
       subscriber: { ...activated.subscriber },
       grant_id: activated.grant_id ?? null,
       expires_at: activated.expires_at,
@@ -5649,7 +5700,7 @@ function discoveryDoc(t) {
       domain: t.domain,
       service_areas: ["US"],
     },
-    signing_keys: publicSigningKeys(t.keys, "discovery"),
+    signing_keys: publicSigningKeys(t.keys),
     endpoints: {
       capabilities: `${origin}/merchant-agent-protocol/capabilities`,
       actions: `${origin}/merchant-agent-protocol/actions`,
@@ -7098,11 +7149,11 @@ async function handleDispute(t, req, res) {
   const quote = t.quotes.get(String(receipt.quote_id));
   const approval = t.approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
-  if (ownership.nonceKey) {
-    (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
-      { action: "dispute", receipt_id: String(receipt.receipt_id) });
-  }
   if (existingDispute) {
+    if (ownership.nonceKey) {
+      (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
+        { action: "dispute", receipt_id: String(receipt.receipt_id) });
+    }
     if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
     return fail(res, 409, "validation", "dispute_already_open",
       "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
@@ -7140,7 +7191,17 @@ async function handleDispute(t, req, res) {
       payment_references: [String(receipt.references?.payment_reference ?? "")].filter(Boolean),
     },
   };
+  // Persist before answering (cycle 23): a failed append throws to the
+  // router (500, no dispute opened, ownership nonce unburned/retryable);
+  // success means the open dispute survives restart, per tenant.
+  persistState({ type: "dispute_opened", domain: t.domain,
+    recorded_at: new Date().toISOString(),
+    receipt_id: String(receipt.receipt_id), idempotency_key: disputeKey, bundle });
   (t.disputes ??= new Map()).set(String(receipt.receipt_id), { idempotency_key: disputeKey, bundle });
+  if (ownership.nonceKey) {
+    (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
+      { action: "dispute", receipt_id: String(receipt.receipt_id) });
+  }
   send(res, 201, bundle);
 }
 
@@ -7246,10 +7307,14 @@ function sweepTenantState(t, now) {
     t.receipts.delete(receiptId);
     t.orders.delete(receiptId);
     t.cancellations.delete(receiptId);
+    t.disputes?.delete(receiptId); // dispute evidence dies with its receipt
     t.eventsByReceipt.delete(receiptId);
     for (const [key, entry] of t.idempotency) {
       if (entry.receipt_id === receiptId) t.idempotency.delete(key);
     }
+  }
+  for (const receiptId of (t.disputes ?? new Map()).keys()) {
+    if (!t.receipts.has(receiptId)) t.disputes.delete(receiptId); // orphan bound
   }
   const receiptApprovalIds = new Set(
     [...t.receipts.values()].map((r) => String(r.approval_id)));
@@ -7259,6 +7324,12 @@ function sweepTenantState(t, now) {
     const receiptGone = consumed && !receiptApprovalIds.has(approvalId);
     if (!receiptGone && (consumed || !Number.isFinite(expiresMs) ||
         now - expiresMs <= APPROVAL_RETENTION_MS)) continue;
+    // Cycle 23: consumed approval under a still-active grant is its
+    // spent-cap record; retain until grant expiry (no cap reset).
+    if (consumed && typeof approval.grant_id === "string") {
+      const grant = t.grants.get(approval.grant_id);
+      if (grant && grant.status === "active" && Date.parse(grant.expires_at) > now) continue;
+    }
     t.approvals.delete(approvalId);
     t.approvalNonces.delete(String(approval.nonce));
     if (t.approvalByQuote.get(String(approval.quote_id)) === approvalId) {
@@ -7266,11 +7337,8 @@ function sweepTenantState(t, now) {
     }
     t.consumedApprovals.delete(approvalId);
     t.invalidatedApprovals.delete(approvalId);
-    const payment = isPlainObject(approval.payment_authorization)
-      ? approval.payment_authorization : undefined;
-    if (typeof payment?.authorization_id === "string") {
-      t.voidedPaymentAuthorizations.delete(payment.authorization_id);
-    }
+    // Cycle 23: voided authorization ids are refused permanently
+    // (GRANTS §3); the void set survives approval sweep/compaction.
   }
   for (const [quoteId, quote] of t.quotes) {
     const expiresMs = Date.parse(String(quote.expires_at));

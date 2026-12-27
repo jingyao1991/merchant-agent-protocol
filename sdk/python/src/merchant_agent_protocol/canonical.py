@@ -277,12 +277,18 @@ def verify_document(
         return False
 
 
-def verify_with_signing_key(doc: Mapping[str, Any], key: Mapping[str, Any]) -> bool:
+def verify_with_signing_key(doc: Mapping[str, Any], key: Mapping[str, Any],
+                            use: Any = None) -> bool:
     """Verify against a published ``signing_keys`` entry.
 
     The entry's ``key_id`` and ``algorithm`` must both match the
     document's signature, so the key is used exactly as published.
+    Key-use split (cycle 23): an entry published with ``use`` verifies
+    only that document class (pass it as ``use``); omitting the purpose
+    fails closed. Absent ``use`` means all purposes.
     """
+    if isinstance(key, Mapping) and "use" in key and key.get("use") != use:
+        return False
     sig = doc.get("signature") if isinstance(doc, Mapping) else None
     if not isinstance(sig, Mapping) or not isinstance(key, Mapping):
         return False

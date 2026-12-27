@@ -40,7 +40,7 @@ async function main(): Promise<void> {
   // Ed25519/ES256/RS256 verifies (CANONICALIZATION §2.1) — never just
   // signing_keys[0] assumed Ed25519.
   const signingKeys = discovery.signing_keys as Array<{ key_id: string; algorithm: "Ed25519" | "ES256" | "RS256"; public_key: string; status?: string }>;
-  assert(verifyDoc(discovery, signingKeys), `discovery document signature verifies (${String(business.legal_name)})`);
+  assert(verifyDoc(discovery, signingKeys, { use: "discovery" }), `discovery document signature verifies (${String(business.legal_name)})`);
   const endpoints = discovery.endpoints as Record<string, string>;
   // Discovery endpoint URLs are canonical https URLs; against a local base we
   // use their pathnames. Action sub-routes live under endpoints.actions.
@@ -63,7 +63,7 @@ async function main(): Promise<void> {
   // Pick a unique future slot so repeated demo runs don't collide on capacity.
   parameters.starts_at = new Date(Date.now() + (7 + Math.random() * 30) * 86400_000).toISOString();
   const quote = await call("POST", `${actionsPath}/quote`, { capability_id: capability.capability_id, parameters });
-  assert(verifyDoc(quote, signingKeys), "quote signature verifies");
+  assert(verifyDoc(quote, signingKeys, { use: "quote" }), "quote signature verifies");
   assert(hashesEqual(quote.commitment_hash, commitmentHash(quote)), "commitment_hash = SHA-256 of canonical quote minus signature/commitment_hash");
   const price = quote.price as { amount_minor: number; currency: string };
   // Canonical cap: scope.max_amount and payment amount_cap must each
@@ -126,13 +126,13 @@ async function main(): Promise<void> {
   };
   const receipt = await call("POST", `${actionsPath}/execute`, executeBody);
   const details = ((receipt.outcome as Record<string, unknown>)?.details ?? {}) as Record<string, unknown>;
-  assert(verifyDoc(receipt, signingKeys, { archival: true }), `signed receipt issued: booking ${String(details.booking_reference)}`);
+  assert(verifyDoc(receipt, signingKeys, { archival: true, use: "receipt" }), `signed receipt issued: booking ${String(details.booking_reference)}`);
   const replay = await call("POST", `${actionsPath}/execute`, executeBody);
   assert(replay.receipt_id === receipt.receipt_id, "idempotent replay returns the same receipt, no double booking");
 
   console.log("6. Fetch receipt + status (follow-up references the receipt)");
   const fetched = await call("GET", `${actionsPath}/receipts/${String(receipt.receipt_id)}`);
-  assert(verifyDoc(fetched, signingKeys, { archival: true }), "fetched receipt signature verifies");
+  assert(verifyDoc(fetched, signingKeys, { archival: true, use: "receipt" }), "fetched receipt signature verifies");
   const status = await call("GET", `${actionsPath}/status/${String(receipt.receipt_id)}`);
   const events = (status.lifecycle_events ?? []) as Array<Record<string, unknown>>;
   console.log(`  status: ${String(status.status)}, ${events.length} lifecycle events (${events.map((e) => e.event_type).join(" -> ")})`);

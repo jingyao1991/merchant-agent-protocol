@@ -187,7 +187,7 @@ function keyFromPrivate(keyId, privateKey, meta = {}) {
   const publicKey = createPublicKey(privateKey);
   return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
     status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
-    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason, use: meta.use };
 }
 function parsePrivateKey(material, label) {
   const text = String(material).replace(/\\n/g, "\n").trim();
@@ -204,6 +204,7 @@ function serializeKeys(keys) {
     ...(k.valid_until ? { valid_until: k.valid_until } : {}),
     ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
     ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+    ...(k.use ? { use: k.use } : {}),
   })) };
 }
 function writeKeyFile(file, data) {
@@ -225,10 +226,21 @@ function keysFromEntries(entries, label) {
     }
     if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
     return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
-      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason, use: e.use };
   });
+  for (const k of keys) {
+    if (k.use !== undefined && !["discovery", "quote", "receipt", "event", "grant"].includes(k.use)) {
+      throw new Error(`${label}: key ${k.key_id} has unknown use ${JSON.stringify(k.use)}`);
+    }
+  }
   const actives = keys.filter((k) => k.status === "active");
   if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  // Single-signer server (cycle 23): active key signs every document
+  // class, so a purpose-restricted active key is refused rather than
+  // published widened to all uses.
+  if (actives[0].use !== undefined) {
+    throw new Error(`${label}: active key ${actives[0].key_id} is restricted to use:${actives[0].use} but this server signs every document class with its single active key; remove use (all purposes) or deploy split signers`);
+  }
   return keys;
 }
 function loadKeySet({ file, privateKeyPem, keyId, label }) {
@@ -254,8 +266,10 @@ function loadKeySet({ file, privateKeyPem, keyId, label }) {
   const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
   return { keys, active: keys[0], source: "ephemeral" };
 }
-const publicSigningKeys = (keys, use) => keys.map((k) => ({
-  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(use ? { use } : {}), status: k.status,
+// Publish each key's own `use` (cycle 23): absent = all purposes.
+// Never relabel the single all-purpose signer use:"discovery".
+const publicSigningKeys = (keys) => keys.map((k) => ({
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(k.use ? { use: k.use } : {}), status: k.status,
   ...(k.valid_from ? { valid_from: k.valid_from } : {}), ...(k.valid_until ? { valid_until: k.valid_until } : {}),
   ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}), ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
 }));
@@ -444,7 +458,13 @@ export function createRegistry(options = {}) {
           !Number.isFinite(Date.parse(listing.expires_at)) ||
           !listing.badge || typeof listing.badge !== "object" ||
           listing.badge.domain !== listing.domain ||
-          listing.badge.level !== listing.level) {
+          listing.badge.level !== listing.level ||
+          // Badge/listing expiry must agree (cycle 23): statusOf reads
+          // the listing expiry, so a state entry whose listing expiry
+          // outlives its signed badge would serve an expired badge as
+          // currently verified.
+          listing.badge.expires_at !== listing.expires_at ||
+          listing.badge.verified_at !== listing.verified_at) {
         throw new Error(`REGISTRY_STATE_FILE ${stateFile}: malformed or duplicate listing entry; refusing to start`);
       }
       listings.set(listing.domain, listing);
@@ -505,7 +525,11 @@ export function createRegistry(options = {}) {
       ...unsigned,
       signature: {
         algorithm: "Ed25519",
-        key_id: keyId,
+        // The ACTIVE key's id, not the configured default (cycle 23): a
+        // key file whose active entry carries its own key_id (rotation)
+        // otherwise produced badges labelled with a key_id that is not
+        // in the published signing_keys, so no verifier could check them.
+        key_id: keySet.active.key_id,
         value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
         signed_at: iso(now()),
       },
@@ -740,7 +764,11 @@ export function createRegistry(options = {}) {
     const signingKeys = d.signing_keys ?? [];
     if (legalName === undefined || displayName === undefined || !profiles || !actionTypes ||
         !Array.isArray(signingKeys) || signingKeys.length > 16 ||
-        signingKeys.some((k) => typeof k?.key_id !== "string" || !k.key_id.length || k.key_id.length > 128)) {
+        signingKeys.some((k) => typeof k?.key_id !== "string" || !k.key_id.length || k.key_id.length > 128) ||
+        // Duplicate key_ids are ambiguous (cycle 23): the SDKs refuse
+        // such a discovery outright, so the registry must not list a
+        // business whose published key set no client will trust.
+        new Set(signingKeys.map((k) => k.key_id)).size !== signingKeys.length) {
       return null;
     }
     return {
@@ -990,7 +1018,17 @@ export function createRegistry(options = {}) {
     if (!fields) {
       return { error: "discovery_fields_too_large", detail: "discovery document fields exceed registry bounds (names <=200 chars, <=16 profiles/signing keys, <=32 action types)" };
     }
-    if (!verifyDocument(d, d.signing_keys, { requireExplicitStatus: true })) {
+    // Signer `use` restriction (cycle 23, SDK/validator parity): a
+    // quote/receipt/event-only key must not mint the discovery document
+    // that publishes it. verifyDocument checks status/algorithm/
+    // valid_until but not use, so enforce it here on the signer entry.
+    const signerEntry = (Array.isArray(d.signing_keys) ? d.signing_keys : [])
+      .find((k) => k?.key_id === d.signature?.key_id);
+    if (signerEntry && signerEntry.use !== undefined && signerEntry.use !== "discovery") {
+      return { error: "discovery_signature_invalid",
+        detail: clip(`discovery signer ${signerEntry.key_id} has use ${signerEntry.use} and must not sign discovery`) };
+    }
+    if (!verifyDocument(d, d.signing_keys, { requireExplicitStatus: true, use: "discovery" })) {
       return { error: "discovery_signature_invalid", detail: "discovery document signature does not verify against its published key" };
     }
 

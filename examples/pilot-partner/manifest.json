@@ -210,6 +210,7 @@
       "vertical_profiles": []
     }
   ],
+  "environment": "test",
   "conformance_level": "L3",
   "conversation_policy": {
     "ai_disclosure_required": true,

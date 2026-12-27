@@ -193,13 +193,32 @@ function governingMs(doc) {
   return Number.NaN;
 }
 
-function keyUsable(key, doc, { archival, requireExplicitStatus }) {
+// Signing purposes (cycle 23, TRUST-AND-IDENTITY section 1.1): a
+// published `use` restricts the key to exactly that document class;
+// absent `use` means all purposes. A restricted key presented without
+// a purpose, a purpose outside this set, or an unknown/non-string
+// `use` verifies nothing -- a caller that forgets the purpose must
+// fail closed, never silently widen a discovery-only key to quotes,
+// receipts, events, or grants.
+export const SIGNING_KEY_USES = ["discovery", "quote", "receipt", "event", "grant"];
+function keyUsable(key, doc, { archival, requireExplicitStatus, use }) {
+  if (use !== undefined && !SIGNING_KEY_USES.includes(use)) return false;
+  if (key.use !== undefined && key.use !== use) return false;
   const status = key.status ?? (requireExplicitStatus ? undefined : "active");
   const signedMs = governingMs(doc);
   if (key.valid_from !== undefined) { const fromMs = Date.parse(key.valid_from); if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) return false; }
   switch (status) {
-    case "active":
-      return true;
+    case "active": {
+      // valid_until bounds even an active key (cycle 23 parity with the
+      // SDKs/validator/adapters): a document whose signed body timestamp
+      // is after the published valid_until was signed by an expired key,
+      // whatever status claims. The registry verifies discovery through
+      // this function, so without this an expired-active discovery signer
+      // earned a listing the SDKs refuse to trust.
+      if (key.valid_until === undefined) return true;
+      const untilMs = Date.parse(key.valid_until);
+      return !Number.isNaN(untilMs) && !Number.isNaN(signedMs) && signedMs <= untilMs;
+    }
     case "retiring":
     case "retired": {
       if (!archival) return false;
@@ -221,7 +240,13 @@ function keyUsable(key, doc, { archival, requireExplicitStatus }) {
  * Verify a signed document against a published signing-key set.
  *
  *   verifyDocument(doc, keys, { archival = false,
- *                               requireExplicitStatus = false } = {})
+ *                               requireExplicitStatus = false,
+ *                               use = undefined } = {})
+ *
+ * `use` is the document class being verified ("discovery" | "quote" |
+ * "receipt" | "event" | "grant"); a key whose published `use` differs
+ * (or is present while `use` is omitted) never verifies. Absent key
+ * `use` means all purposes.
  *
  * `doc` carries a top-level `signature` {algorithm, key_id, value,
  * signed_at}; the signed bytes are the canonical JSON (§1) of the
@@ -234,7 +259,7 @@ function keyUsable(key, doc, { archival, requireExplicitStatus }) {
  * the live/archival policy above, and the signature must verify under
  * §2.1 strict encodings. Returns false, never throws, on any defect.
  */
-export function verifyDocument(doc, keys, { archival = false, requireExplicitStatus = false } = {}) {
+export function verifyDocument(doc, keys, { archival = false, requireExplicitStatus = false, use = undefined } = {}) {
   const sig = doc?.signature;
   if (!sig || typeof sig !== "object" || Array.isArray(sig)) return false;
   if (!SIGNING_ALGORITHMS.includes(sig.algorithm)) return false;
@@ -245,7 +270,7 @@ export function verifyDocument(doc, keys, { archival = false, requireExplicitSta
   if (candidates.length !== 1) return false;
   const key = candidates[0];
   if (key.algorithm !== sig.algorithm) return false;
-  if (!keyUsable(key, doc, { archival, requireExplicitStatus })) return false;
+  if (!keyUsable(key, doc, { archival, requireExplicitStatus, use })) return false;
   const { signature: _ignored, ...unsigned } = doc;
   let message;
   try {
@@ -260,7 +285,11 @@ export function verifyDocument(doc, keys, { archival = false, requireExplicitSta
  * Verify a signed document against ONE presented signing key — the
  * agent/principal counterpart of verifyDocument's published key set.
  *
- *   verifyWithSigningKey(doc, key)
+ *   verifyWithSigningKey(doc, key, { use } = {})
+ *
+ * A presented entry carrying a published `use` verifies only for that
+ * exact purpose (pass it as opts.use); agent/principal entries carry
+ * no `use` and are unaffected.
  *
  * `key` is a presented agent_signing_key / principal_signing_key entry
  * ({key_id, algorithm, public_key, status?}). The signature's key_id
@@ -276,7 +305,7 @@ export function verifyDocument(doc, keys, { archival = false, requireExplicitSta
  * identity is the caller's signer-authority/mandate check. Returns
  * false, never throws, on any defect.
  */
-export function verifyWithSigningKey(doc, key) {
+export function verifyWithSigningKey(doc, key, { use = undefined } = {}) {
   if (!key || typeof key !== "object" || Array.isArray(key)) return false;
   if (typeof key.key_id !== "string" || !key.key_id) return false;
   if (!SIGNING_ALGORITHMS.includes(key.algorithm)) return false;
@@ -285,5 +314,6 @@ export function verifyWithSigningKey(doc, key) {
   return verifyDocument(doc, [{
     key_id: key.key_id, algorithm: key.algorithm,
     public_key: key.public_key, status: "active",
-  }]);
+    ...(key.use !== undefined ? { use: key.use } : {}),
+  }], { use });
 }

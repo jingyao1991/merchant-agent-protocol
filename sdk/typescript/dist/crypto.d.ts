@@ -80,4 +80,4 @@ export declare const verifyDocument: typeof verify;
  * algorithm must both match the document's signature, so the key is
  * used exactly as published. Returns false on any mismatch.
  */
-export declare function verifyWithSigningKey(doc: Record<string, unknown>, key: Pick<SigningKey, "key_id" | "algorithm" | "public_key">): boolean;
+export declare function verifyWithSigningKey(doc: Record<string, unknown>, key: Pick<SigningKey, "key_id" | "algorithm" | "public_key" | "use">, use?: SigningKey["use"]): boolean;

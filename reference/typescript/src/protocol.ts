@@ -65,7 +65,8 @@ export interface SigningKey {
   algorithm: SigningAlgorithm;
   /** Strict unpadded base64url (§2.1): Ed25519 raw 32 bytes; ES256/RS256 DER SPKI. */
   public_key: string;
-  use?: "discovery" | "quote" | "receipt" | "event";
+  /** Absent = all purposes; present = only that class (cycle 23). */
+  use?: "discovery" | "quote" | "receipt" | "event" | "grant";
   status: "pending" | "active" | "retiring" | "retired" | "revoked";
   revoked_at?: string;
   revocation_reason?: "compromise" | "loss" | "superseded" | "cessation";
@@ -199,6 +200,7 @@ export interface KeyPair {
   valid_until?: string;
   revoked_at?: string;
   revocation_reason?: SigningKey["revocation_reason"];
+  use?: SigningKey["use"];
   /** This reference implementation's own signing keys are Ed25519. */
   algorithm: "Ed25519";
   /** base64url raw Ed25519 public key, as published in discovery signing_keys. */
@@ -214,11 +216,15 @@ export function generateKeyPair(key_id: string): KeyPair {
 }
 
 export function signingKey(key: KeyPair, use?: SigningKey["use"]): SigningKey {
+  // Publish the key's own restriction (cycle 23): never relabel a
+  // single all-purpose signer use:"discovery" -- it also signs
+  // quotes/receipts/events/grants, and verifiers now refuse those.
+  const effectiveUse = use ?? key.use;
   return {
     key_id: key.key_id,
     algorithm: "Ed25519",
     public_key: key.public_key,
-    ...(use ? { use } : {}),
+    ...(effectiveUse ? { use: effectiveUse } : {}),
     status: key.status,
     ...(key.valid_from ? { valid_from: key.valid_from } : {}),
     ...(key.valid_until ? { valid_until: key.valid_until } : {}),
@@ -308,6 +314,7 @@ export interface PresentedSigningKey {
   key_id: string;
   algorithm: SigningAlgorithm;
   public_key: string;
+  use?: string;
   status?: string;
   valid_from?: string;
   valid_until?: string;
@@ -329,13 +336,23 @@ function governingMs(doc: Record<string, unknown>) {
   return Number.NaN;
 }
 
+const SIGNING_KEY_USES = ["discovery", "quote", "receipt", "event", "grant"];
 function keyUsable(key: PresentedSigningKey, doc: Record<string, unknown>,
-    opts: { archival?: boolean; requireExplicitStatus?: boolean }): boolean {
+    opts: { archival?: boolean; requireExplicitStatus?: boolean; use?: string }): boolean {
+  // Key-use split (cycle 23, identity/verify.mjs parity): restricted
+  // key + wrong/unspecified purpose, or unknown purpose, fails closed.
+  if (opts.use !== undefined && !SIGNING_KEY_USES.includes(opts.use)) return false;
+  if (key.use !== undefined && key.use !== opts.use) return false;
   const status = key.status ?? (opts.requireExplicitStatus ? undefined : "active");
   const signedMs = governingMs(doc);
   if (key.valid_from !== undefined) { const fromMs = Date.parse(key.valid_from); if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) return false; }
   switch (status) {
-    case "active": return true;
+    case "active": {
+      // valid_until bounds even an active key (cycle 23, identity parity).
+      if (key.valid_until === undefined) return true;
+      const untilMs = Date.parse(key.valid_until);
+      return !Number.isNaN(untilMs) && !Number.isNaN(signedMs) && signedMs <= untilMs;
+    }
     case "retiring":
     case "retired": {
       if (!opts.archival) return false;
@@ -361,7 +378,7 @@ function keyUsable(key: PresentedSigningKey, doc: Record<string, unknown>,
  */
 export function verifyDocument(
   doc: Record<string, unknown>, keys: unknown,
-  opts: { archival?: boolean; requireExplicitStatus?: boolean } = {},
+  opts: { archival?: boolean; requireExplicitStatus?: boolean; use?: SigningKey["use"] } = {},
 ): boolean {
   const sig = doc?.signature as Signature | undefined;
   if (!sig || typeof sig !== "object" || Array.isArray(sig)) return false;
@@ -392,14 +409,15 @@ export function verifyDocument(
  * and strict §2.1 encodings apply for all three algorithms. Proves key
  * possession only. Never throws.
  */
-export function verifyWithSigningKey(doc: Record<string, unknown>, key: unknown): boolean {
+export function verifyWithSigningKey(doc: Record<string, unknown>, key: unknown,
+    opts: { use?: SigningKey["use"] } = {}): boolean {
   if (!key || typeof key !== "object" || Array.isArray(key)) return false;
   const k = key as PresentedSigningKey;
   if (typeof k.key_id !== "string" || !k.key_id) return false;
   if (!(SIGNING_ALGORITHMS as readonly unknown[]).includes(k.algorithm)) return false;
   if (typeof k.public_key !== "string" || !k.public_key) return false;
   if (k.status !== undefined && k.status !== "active") return false;
-  return verifyDocument(doc, [{ ...k, status: "active" }]);
+  return verifyDocument(doc, [{ ...k, status: "active" }], opts);
 }
 
 /** Return a copy of `doc` with a schema-shaped `signature` over the canonical unsigned doc. */
@@ -428,12 +446,12 @@ export function signDoc<T extends Record<string, unknown>>(doc: T, key: KeyPair)
 export function verifyDoc(
   doc: Record<string, unknown>,
   key: string | PresentedSigningKey | PresentedSigningKey[],
-  algorithm: SigningAlgorithm | { archival?: boolean; requireExplicitStatus?: boolean } = "Ed25519",
+  algorithm: SigningAlgorithm | { archival?: boolean; requireExplicitStatus?: boolean; use?: SigningKey["use"] } = "Ed25519",
 ): boolean {
   if (Array.isArray(key)) {
     return verifyDocument(doc, key, typeof algorithm === "object" ? algorithm : {});
   }
-  if (key && typeof key === "object") return verifyWithSigningKey(doc, key);
+  if (key && typeof key === "object") return verifyWithSigningKey(doc, key, typeof algorithm === "object" ? algorithm : {});
   const sig = doc?.signature as Signature | undefined;
   if (!sig || typeof sig.key_id !== "string" || !sig.key_id) return false;
   const alg = typeof algorithm === "string" ? algorithm : "Ed25519";
@@ -451,7 +469,7 @@ function keyFromPrivate(keyId: string, privateKey: KeyObject, meta: Record<strin
   const publicKey = createPublicKey(privateKey);
   return { key_id: keyId, algorithm: "Ed25519", privateKey, public_key: publicKey.export({ format: "jwk" }).x,
     status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
-    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason, use: meta.use };
 }
 function parsePrivateKey(material: string, label: string): KeyObject {
   const text = String(material).replace(/\\n/g, "\n").trim();
@@ -468,6 +486,7 @@ function serializeKeys(keys: KeyPair[]) {
     ...(k.valid_until ? { valid_until: k.valid_until } : {}),
     ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
     ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+    ...(k.use ? { use: k.use } : {}),
   })) };
 }
 function writeKeyFile(file: string, data: unknown) {
@@ -489,10 +508,22 @@ function keysFromEntries(entries: any, label: string): KeyPair[] {
     }
     if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
     return { key_id: e.key_id, algorithm: "Ed25519", privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
-      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason, use: e.use };
   });
+  for (const k of keys) {
+    if (k.use !== undefined && !SIGNING_KEY_USES.includes(k.use)) {
+      throw new Error(`${label}: key ${k.key_id} has unknown use ${JSON.stringify(k.use)}`);
+    }
+  }
   const actives = keys.filter((k) => k.status === "active");
   if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  // Single-signer server (cycle 23): the active key signs discovery,
+  // quotes, receipts, events, and grants, so a purpose-restricted
+  // active key cannot be honoured -- refuse rather than publish it
+  // widened to all uses. Split keys need a multi-signer deployment.
+  if (actives[0].use !== undefined) {
+    throw new Error(`${label}: active key ${actives[0].key_id} is restricted to use:${actives[0].use} but this server signs every document class with its single active key; remove use (all purposes) or deploy split signers`);
+  }
   return keys;
 }
 export function loadKeySet({ file, privateKeyPem, keyId, label }: { file?: string; privateKeyPem?: string; keyId: string; label: string }): { keys: KeyPair[]; active: KeyPair; source: string } {

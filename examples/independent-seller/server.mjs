@@ -281,7 +281,7 @@ function keyFromPrivate(keyId, privateKey, meta = {}) {
   const publicKey = createPublicKey(privateKey);
   return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
     status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
-    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason, use: meta.use };
 }
 function parsePrivateKey(material, label) {
   const text = String(material).replace(/\\n/g, "\n").trim();
@@ -298,6 +298,7 @@ function serializeKeys(keys) {
     ...(k.valid_until ? { valid_until: k.valid_until } : {}),
     ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
     ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+    ...(k.use ? { use: k.use } : {}),
   })) };
 }
 function writeKeyFile(file, data) {
@@ -319,10 +320,21 @@ function keysFromEntries(entries, label) {
     }
     if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
     return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
-      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason, use: e.use };
   });
+  for (const k of keys) {
+    if (k.use !== undefined && !["discovery", "quote", "receipt", "event", "grant"].includes(k.use)) {
+      throw new Error(`${label}: key ${k.key_id} has unknown use ${JSON.stringify(k.use)}`);
+    }
+  }
   const actives = keys.filter((k) => k.status === "active");
   if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  // Single-signer server (cycle 23): active key signs every document
+  // class, so a purpose-restricted active key is refused rather than
+  // published widened to all uses.
+  if (actives[0].use !== undefined) {
+    throw new Error(`${label}: active key ${actives[0].key_id} is restricted to use:${actives[0].use} but this server signs every document class with its single active key; remove use (all purposes) or deploy split signers`);
+  }
   return keys;
 }
 function loadKeySet({ file, privateKeyPem, keyId, label }) {
@@ -348,8 +360,10 @@ function loadKeySet({ file, privateKeyPem, keyId, label }) {
   const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
   return { keys, active: keys[0], source: "ephemeral" };
 }
-const publicSigningKeys = (keys, use) => keys.map((k) => ({
-  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(use ? { use } : {}), status: k.status,
+// Publish each key's own `use` (cycle 23): absent = all purposes.
+// Never relabel the single all-purpose signer use:"discovery".
+const publicSigningKeys = (keys) => keys.map((k) => ({
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(k.use ? { use: k.use } : {}), status: k.status,
   ...(k.valid_from ? { valid_from: k.valid_from } : {}), ...(k.valid_until ? { valid_until: k.valid_until } : {}),
   ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}), ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
 }));
@@ -364,7 +378,7 @@ const consumedApprovals = new Set(); // single-use: an approval executes at most
 const receipts = new Map(); // receipt_id -> signed receipt (orders + cancellations)
 const orders = new Map(); // receipt_id -> {items, status, ...} fulfillment state
 const cancellations = new Map(); // order receipt_id -> cancellation receipt
-const disputes = new Map(); // Cycle 22: receipt_id -> {idempotency_key, bundle} (one open dispute per receipt)
+const disputes = new Map(); // Cycle 22/23: receipt_id -> {idempotency_key, bundle} (one open dispute per receipt, persisted)
 const idempotency = new Map(); // key -> {payload_hash, receipt_id}
 const eventsByReceipt = new Map();
 const eventsByQuote = new Map(); // quote_id -> quote-subject events (quote.expired)
@@ -786,6 +800,9 @@ function authenticatedReadIssue(req, receipt, action, approvalsMap) {
 //   execution    {quote_id, approval_id, items, receipt, order,
 //                 idempotency: {key, payload_hash, receipt_id}, events}
 //   cancellation {order_receipt_id, items, cancellation, events}
+//   dispute_opened {receipt_id, idempotency_key, bundle}  (cycle 23:
+//                 one open dispute per receipt; replay returns the
+//                 original bundle, a second key stays refused)
 //   event_subscription {subscription}  (snapshot upsert; incl. nonce +
 //                 management-token hash, never the token itself; grant_id
 //                 binds it to a grant, null/absent in pre-grant records)
@@ -931,6 +948,7 @@ function buildSnapshotRecord() {
     receipts: [...receipts.entries()],
     orders: [...orders.entries()],
     cancellations: [...cancellations.entries()],
+    disputes: [...disputes.entries()],
     idempotency: [...idempotency.entries()],
     events_by_receipt: [...eventsByReceipt.entries()],
     events_by_quote: [...eventsByQuote.entries()],
@@ -1046,6 +1064,13 @@ function validateSnapshotRecord(record) {
       throw new Error("corrupt snapshot: cancellations entries must carry receipt_id");
     }
   }
+  // Optional for snapshots written before cycle 23 persisted disputes.
+  if (state.disputes !== undefined) {
+    for (const [receiptId, entry] of snapshotEntries(state, "disputes")) {
+      validateStateRecord({ v: 1, type: "dispute_opened", receipt_id: receiptId,
+        idempotency_key: entry?.idempotency_key, bundle: entry?.bundle });
+    }
+  }
   for (const [, entry] of snapshotEntries(state, "idempotency")) {
     if (!isPlainObject(entry) || typeof entry.payload_hash !== "string" || !entry.payload_hash ||
         typeof entry.receipt_id !== "string" || !entry.receipt_id) {
@@ -1113,6 +1138,8 @@ function applySnapshotRecord(record) {
   fill(receipts, "receipts");
   fill(orders, "orders");
   fill(cancellations, "cancellations");
+  if (state.disputes !== undefined) fill(disputes, "disputes");
+  else disputes.clear();
   idempotency.clear();
   for (const [key, value] of state.idempotency) {
     const receipt = receipts.get(value.receipt_id);
@@ -1189,6 +1216,17 @@ function validateStateRecord(record) {
       validateStateItems(record.items);
       validateStateEvents(record.events);
       break;
+    case "dispute_opened": {
+      const b = record.bundle;
+      if (typeof record.receipt_id !== "string" || !record.receipt_id ||
+          typeof record.idempotency_key !== "string" || !record.idempotency_key ||
+          !isPlainObject(b) || typeof b.dispute_id !== "string" || !b.dispute_id ||
+          b.receipt_id !== record.receipt_id || b.status !== "opened" ||
+          typeof b.opened_at !== "string") {
+        throw new Error("dispute_opened record must carry receipt_id, idempotency_key, and its opened bundle");
+      }
+      break;
+    }
     case "quote_expired": {
       if (typeof record.quote_id !== "string" || !record.quote_id ||
           !isPlainObject(record.event) ||
@@ -1205,7 +1243,14 @@ function validateStateRecord(record) {
       if (record.subscription.status !== "deleted" ||
           !isPlainObject(record.event) ||
           record.event.event_type !== "subscription.cancelled" ||
-          record.event.subject?.subscription_id !== record.subscription.subscription_id) {
+          record.event.subject?.subscription_id !== record.subscription.subscription_id ||
+          // Cycle 23: cancelled pending deliveries ride in the record
+          // (absent in pre-cycle-23 records).
+          (record.deliveries !== undefined &&
+            (!Array.isArray(record.deliveries) || record.deliveries.some((d) =>
+              !isPlainObject(d) || typeof d.delivery_id !== "string" ||
+              d.subscription_id !== record.subscription.subscription_id ||
+              d.status !== "cancelled")))) {
         throw new Error("subscription_cancelled record must carry deleted subscription + its event");
       }
       validateStateEvents([record.event]);
@@ -1232,6 +1277,7 @@ function validateStateRecord(record) {
           !isPlainObject(s.agent_signing_key) ||
           typeof s.agent_signing_key.public_key !== "string" ||
           typeof s.nonce !== "string" ||
+          !(s.audience === undefined || s.audience === null || s.audience === DOMAIN) ||
           !(s.grant_id === undefined || s.grant_id === null ||
             (typeof s.grant_id === "string" && s.grant_id))) {
         throw new Error("event_subscription record must carry a subscription snapshot");
@@ -1522,7 +1568,8 @@ function appendStateRecord(record, { initial = false } = {}) {
     // Cycle-4 disk-fill bound (see reference): safety records tied to
     // existing commitments still append; new commitments stop at cap.
     const safetyRecord = record.type === "meta" ||
-      record.type === "cancellation" || record.type === "grant_revoked" ||
+      record.type === "cancellation" || record.type === "dispute_opened" ||
+      record.type === "grant_revoked" ||
       record.type === "quote_expired" || record.type === "subscription_cancelled" ||
       record.type === "event_delivery" ||
       (record.type === "event_subscription" && record.subscription?.status === "deleted");
@@ -1667,6 +1714,14 @@ function replayStateRecord(record) {
       noteReplayedEvents(record.order_receipt_id, record.events);
       return;
     }
+    case "dispute_opened": {
+      if (!receipts.has(record.receipt_id) || disputes.has(record.receipt_id)) {
+        throw new Error(`MERCHANT_AGENT_PROTOCOL_STATE_FILE ${STATE_FILE}: dispute_opened for unknown/already-disputed receipt ${record.receipt_id}`);
+      }
+      disputes.set(record.receipt_id,
+        { idempotency_key: record.idempotency_key, bundle: record.bundle });
+      return;
+    }
     case "quote_expired":
       noteReplayedSubjectEvents(eventsByQuote, record.quote_id, [record.event]);
       return;
@@ -1675,6 +1730,9 @@ function replayStateRecord(record) {
       sub.grant_id = sub.grant_id ?? null;
       eventSubscriptions.set(sub.subscription_id, sub);
       subscriptionNonces.add(sub.nonce);
+      for (const delivery of record.deliveries ?? []) {
+        eventDeliveries.set(delivery.delivery_id, delivery);
+      }
       noteReplayedSubjectEvents(eventsBySubscription, sub.subscription_id, [record.event]);
       return;
     }
@@ -2766,7 +2824,9 @@ async function readJson(req) {
 // extensions["io.github.jingyao1991.merchant-agent-protocol.reference"].agent_signing_key names
 // the key and signature verifies over the canonical body minus signature,
 // with signed requested_at within ±5 minutes (cycle 21; signature.signed_at
-// advisory only) and a single-use nonce (persisted with
+// advisory only), signed audience naming this business when present
+// (cycle 23; absent = legacy unbound, stored null), and a single-use
+// nonce (persisted with
 // the subscription, so replay is rejected across restarts too). Scopes are
 // limited to events.read (+ receipts.read); event-type patterns to the
 // quote/approval/execution/receipt/cancellation/order/business namespaces.
@@ -2807,7 +2867,7 @@ const SUBSCRIPTION_EVENT_NAMESPACES = new Set(
    "payment", "subscription", "order", "business"]);
 const SUBSCRIPTION_FIELDS = new Set([
   "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
-  "expires_at", "subscription_secret", "nonce", "requested_at", "signature", "extensions",
+  "expires_at", "subscription_secret", "nonce", "requested_at", "audience", "signature", "extensions",
   "grant_id", "protocol_version",
 ]);
 
@@ -3021,6 +3081,7 @@ function subscriptionPublicView(sub) {
     event_types: [...sub.event_types],
     scopes: [...sub.scopes],
     subject_filter: sub.subject_filter ? { receipt_ids: [...sub.subject_filter.receipt_ids] } : null,
+    audience: sub.audience ?? null,
     grant_id: sub.grant_id ?? null,
     subscriber: { ...sub.subscriber },
     expires_at: sub.expires_at,
@@ -3460,11 +3521,13 @@ async function handleCreateSubscription(req, res) {
       typeof body.signature?.value !== "string" ||
       typeof body.signature?.signed_at !== "string" ||
       !Number.isFinite(requestedAt) || Math.abs(Date.now() - requestedAt) > 5 * 60_000 ||
+      !(body.audience === undefined || body.audience === DOMAIN) ||
       !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_subscription_signature",
       "Subscription signature does not verify against the agent signing key " +
       "(extensions[\"io.github.jingyao1991.merchant-agent-protocol.reference\"].agent_signing_key), " +
-      "or signed requested_at is missing/outside the ±5 minute window (signature.signed_at is advisory only).");
+      "signed requested_at is missing/outside the ±5 minute window (signature.signed_at is advisory only), " +
+      "or signed audience names another business.");
   }
   if (subscriptionNonces.has(body.nonce) || subscriptionNonceReservations.has(body.nonce)) {
     return fail(res, 409, "consent", "subscription_replay",
@@ -3567,6 +3630,7 @@ async function handleCreateSubscription(req, res) {
       scopes: [...new Set(body.scopes)],
       subject_filter: subjectFilter,
       grant_id: body.grant_id ?? null,
+      audience: typeof body.audience === "string" ? body.audience : null,
       subscriber: { pseudonymous_id: subscriber.pseudonymous_id, platform: subscriber.platform },
       expires_at: new Date(expiresAtMs).toISOString(),
       created_at: new Date(now).toISOString(),
@@ -3620,6 +3684,7 @@ async function handleCreateSubscription(req, res) {
         event_types: active.event_types,
         scopes: active.scopes,
         subject_filter: active.subject_filter,
+        audience: active.audience ?? null,
         grant_id: active.grant_id ?? null,
         subscriber: active.subscriber,
         expires_at: active.expires_at,
@@ -3755,11 +3820,21 @@ function handleDeleteSubscription(req, res, subscriptionId) {
   const deleted = { ...sub, status: "deleted" };
   const effectiveAt = new Date().toISOString();
   const event = buildSubscriptionCancelledEvent(sub, "subscriber", effectiveAt, eventSequence);
+  // Cycle 23: pending deliveries cancel in the same atomic record
+  // (grant-cascade/gateway parity), not pending forever.
+  const cancelledDeliveries = [...eventDeliveries.values()]
+    .filter((d) => d.subscription_id === subscriptionId && d.status === "pending")
+    .map((d) => ({ ...d, status: "cancelled", next_attempt_at: null,
+      last_error: "subscription_deleted", updated_at: effectiveAt }));
   // Tombstone + subscription.cancelled in one atomic record.
   if (!persistMutation(res, {
     v: 1, type: "subscription_cancelled", subscription: deleted, event,
+    deliveries: cancelledDeliveries,
   })) return;
   eventSubscriptions.set(subscriptionId, deleted);
+  for (const delivery of cancelledDeliveries) {
+    eventDeliveries.set(delivery.delivery_id, delivery);
+  }
   commitSubjectEvents(eventsBySubscription, subscriptionId, [event]);
   for (const delivery of eventDeliveries.values()) {
     if (delivery.subscription_id !== subscriptionId) continue;
@@ -4901,7 +4976,7 @@ function discoveryDoc() {
       domain: DOMAIN,
       service_areas: ["US"],
     },
-    signing_keys: publicSigningKeys(keySet.keys, "discovery"),
+    signing_keys: publicSigningKeys(keySet.keys),
     endpoints: {
       capabilities: `${ORIGIN}/merchant-agent-protocol/capabilities`,
       actions: `${ORIGIN}/merchant-agent-protocol/actions`,
@@ -5811,11 +5886,11 @@ async function handleDispute(req, res) {
   const quote = quotes.get(String(receipt.quote_id));
   const approval = approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
-  if (ownership.nonceKey) {
-    receiptRequestNonces.set(ownership.nonceKey,
-      { action: "dispute", receipt_id: String(receipt.receipt_id) });
-  }
   if (existingDispute) {
+    if (ownership.nonceKey) {
+      receiptRequestNonces.set(ownership.nonceKey,
+        { action: "dispute", receipt_id: String(receipt.receipt_id) });
+    }
     if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
     return fail(res, 409, "validation", "dispute_already_open",
       "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
@@ -5854,7 +5929,16 @@ async function handleDispute(req, res) {
       payment_references: [String(receipt.references?.payment_reference ?? "")].filter(Boolean),
     },
   };
+  // Persist before answering (cycle 23): a failed append answers 500
+  // with no dispute opened and the ownership nonce unburned (retryable);
+  // success means the open dispute survives restart.
+  if (!persistMutation(res, { v: 1, type: "dispute_opened",
+    receipt_id: String(receipt.receipt_id), idempotency_key: disputeKey, bundle })) return;
   disputes.set(String(receipt.receipt_id), { idempotency_key: disputeKey, bundle });
+  if (ownership.nonceKey) {
+    receiptRequestNonces.set(ownership.nonceKey,
+      { action: "dispute", receipt_id: String(receipt.receipt_id) });
+  }
   send(res, 201, bundle);
 }
 
@@ -5929,10 +6013,14 @@ function sweepState(force = false) {
     receipts.delete(receiptId);
     orders.delete(receiptId);
     cancellations.delete(receiptId);
+    disputes.delete(receiptId); // dispute evidence dies with its receipt
     eventsByReceipt.delete(receiptId);
     for (const [key, entry] of idempotency) {
       if (entry.receipt_id === receiptId) idempotency.delete(key);
     }
+  }
+  for (const receiptId of disputes.keys()) {
+    if (!receipts.has(receiptId)) disputes.delete(receiptId); // orphan bound
   }
   const receiptApprovalIds = new Set(
     [...receipts.values()].map((r) => String(r.approval_id)));
@@ -5944,6 +6032,12 @@ function sweepState(force = false) {
     const receiptGone = consumed && !receiptApprovalIds.has(approvalId);
     if (!receiptGone && (consumed || !Number.isFinite(expiresMs) ||
         now - expiresMs <= APPROVAL_RETENTION_MS)) continue;
+    // Cycle 23: consumed approval under a still-active grant is its
+    // spent-cap record; retain until grant expiry (no cap reset).
+    if (consumed && typeof approval.grant_id === "string") {
+      const grant = grants.get(approval.grant_id);
+      if (grant && grant.status === "active" && Date.parse(grant.expires_at) > now) continue;
+    }
     approvals.delete(approvalId);
     approvalNonces.delete(String(approval.nonce));
     if (approvalByQuote.get(String(approval.quote_id)) === approvalId) {
@@ -5951,10 +6045,8 @@ function sweepState(force = false) {
     }
     consumedApprovals.delete(approvalId);
     invalidatedApprovals.delete(approvalId);
-    const payment = isPlainObject(approval.payment_authorization) ? approval.payment_authorization : undefined;
-    if (typeof payment?.authorization_id === "string") {
-      voidedPaymentAuthorizations.delete(payment.authorization_id);
-    }
+    // Cycle 23: voided authorization ids are refused permanently
+    // (GRANTS §3); the void set survives approval sweep/compaction.
   }
   // Quotes: expired past grace with no retained approval and not executed
   // (executed quotes go once their receipt/approval are gone).

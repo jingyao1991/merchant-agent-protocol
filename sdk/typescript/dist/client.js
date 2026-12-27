@@ -88,11 +88,13 @@ const LIVE_KINDS = new Set(["discovery", "quote"]);
  */
 export function keyPolicyViolation(key, signedAt, kind) {
     const signedMs = signedAt ? Date.parse(signedAt) : Number.NaN;
-    // Discovery signer use restriction (TRUST-AND-IDENTITY section 1.1):
-    // use:"discovery" or no use (all uses). A quote/receipt/event-only
-    // key must not mint the discovery document that publishes it.
-    if (kind === "discovery" && key.use !== undefined && key.use !== "discovery") {
-        return `signing key ${key.key_id} has use ${String(key.use)} and must not sign discovery`;
+    // Key-use split (cycle 23, TRUST-AND-IDENTITY section 1.1): absent
+    // `use` means all purposes; a published `use` restricts the key to
+    // exactly that document class (lifecycle events are use:"event").
+    // Unknown/non-string use verifies nothing.
+    const purpose = kind === "lifecycle" ? "event" : kind;
+    if (key.use !== undefined && key.use !== purpose) {
+        return `signing key ${key.key_id} has use ${String(key.use)} and must not sign ${kind}`;
     }
     if (key.valid_from !== undefined) {
         const fromMs = Date.parse(key.valid_from);
@@ -379,11 +381,20 @@ export function buildSubscriptionRequest(input, agentKey) {
     }, agentKey);
 }
 export function buildGrantRequest(input, agentKey) {
+    // Cycle 23: normalize expires_at to canonical ISO-millis Z before
+    // hashing/signing. Businesses normalize the expiry and compute
+    // terms_hash over the normalized instant, so an input spelled
+    // "...T00:00:00Z" or with an offset hashed differently here and
+    // every such grant was refused grant_consent_invalid.
+    const expiresMs = Date.parse(input.expires_at);
+    if (!Number.isFinite(expiresMs)) {
+        throw new MerchantAgentProtocolVerificationError(`grant expires_at is not a valid date-time: ${String(input.expires_at)}`);
+    }
     const terms = {
         business: input.business, grantor: input.grantor, scopes: input.scopes,
         capability_ids: input.capability_ids ?? [], data_fields: input.data_fields ?? [],
         spending_cap: input.spending_cap ?? null, purpose: input.purpose,
-        expires_at: input.expires_at,
+        expires_at: new Date(expiresMs).toISOString(),
     };
     const now = new Date().toISOString();
     return sign({
@@ -529,10 +540,12 @@ export function simulatedPaymentAuthorization() {
         status: "authorized",
     };
 }
-/** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
+/** Exact loopback hosts only (cycle 23): localhost, 127.0.0.1, ::1.
+ * *.localhost and other 127.0.0.0/8 spellings get no http or
+ * domain-binding exemption. */
 function isLoopbackHost(hostname) {
     const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-    return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 /**
  * Validate the configured business base URL: http(s) only, no embedded
@@ -650,9 +663,11 @@ export class MerchantAgentProtocolClient {
         // Identity anchor (TRUST-AND-IDENTITY section 1.1): the signed
         // business.domain MUST match the serving host. The signature is
         // self-signed by keys inside the document, so without this check
-        // any host could present another business's identity. Loopback
-        // development bases are exempt (canonical domain, local host).
-        if (!isLoopbackHost(this.base.hostname)) {
+        // any host could present another business's identity. Exemption
+        // (cycle 23): exact loopback host AND environment:"test" only --
+        // a production (or undeclared-environment) document claiming
+        // another domain from loopback is refused, never exempted.
+        if (!(isLoopbackHost(this.base.hostname) && doc.environment === "test")) {
             let domain = "";
             try {
                 domain = new URL(`https://${String(doc.business?.domain ?? "")}`).hostname
@@ -671,13 +686,13 @@ export class MerchantAgentProtocolClient {
                 .map((k) => [k.key_id, k]));
             for (const key of doc.signing_keys ?? []) {
                 const old = prior.get(key.key_id);
-                if (old && (old.public_key !== key.public_key || old.algorithm !== key.algorithm)) {
-                    throw new MerchantAgentProtocolVerificationError(`signing key ${key.key_id} changed its public key/algorithm on re-discovery; refusing an unannounced key substitution`);
+                if (old && (old.public_key !== key.public_key || old.algorithm !== key.algorithm || old.use !== key.use)) {
+                    throw new MerchantAgentProtocolVerificationError(`signing key ${key.key_id} changed its public key/algorithm/use on re-discovery; refusing an unannounced key substitution`);
                 }
             }
         }
         const key = this.keyFor(doc, doc, "discovery");
-        if (!verifyWithSigningKey(doc, key)) {
+        if (!verifyWithSigningKey(doc, key, "discovery")) {
             throw new MerchantAgentProtocolVerificationError("discovery document signature does not verify");
         }
         // Version negotiation (cycle 21): read protocol_versions from the
@@ -999,16 +1014,35 @@ export class MerchantAgentProtocolClient {
             (status.lifecycle_events !== undefined && !Array.isArray(status.lifecycle_events))) {
             throw new MerchantAgentProtocolVerificationError("status response is malformed or for a different receipt");
         }
+        // Cycle 23: the event list must be this receipt's hash chain, in
+        // order — subject binding is required (not merely checked when
+        // present), sequences strictly increase, each previous_event_hash
+        // links to the prior event, and event_ids do not repeat. Without
+        // this a business could drop/reorder/duplicate signed events and
+        // every individual signature still verified.
+        let priorEventHash = undefined;
+        let priorSequence = -1;
+        const seenEventIds = new Set();
         for (const event of status.lifecycle_events ?? []) {
             if (!event || typeof event !== "object" || Array.isArray(event)) {
                 throw new MerchantAgentProtocolVerificationError("lifecycle event is not an object");
             }
             const subject = event.subject;
-            if ((subject?.receipt_id !== undefined && subject.receipt_id !== receiptId) ||
-                (subject?.business?.domain !== undefined &&
-                    subject.business.domain !== discovery.business?.domain)) {
+            if (subject?.receipt_id !== receiptId ||
+                subject?.business?.domain !== discovery.business?.domain) {
                 throw new MerchantAgentProtocolVerificationError(`lifecycle event ${event.event_type} subject does not match this receipt/business`);
             }
+            const ev = event;
+            if (typeof ev.event_id !== "string" || !ev.event_id ||
+                seenEventIds.has(ev.event_id) ||
+                !Number.isSafeInteger(ev.sequence) || ev.sequence <= priorSequence ||
+                (priorEventHash !== undefined &&
+                    !hashesEqual(ev.previous_event_hash, priorEventHash))) {
+                throw new MerchantAgentProtocolVerificationError(`lifecycle event ${event.event_type} breaks the receipt event chain (id/sequence/previous_event_hash)`);
+            }
+            seenEventIds.add(ev.event_id);
+            priorSequence = ev.sequence;
+            priorEventHash = ev.event_hash;
             const { signature: _sig, event_hash: eventHash, ...eventUnsigned } = event;
             if (!hashesEqual(eventHash, sha256Hash(eventUnsigned))) {
                 throw new MerchantAgentProtocolVerificationError(`lifecycle event ${event.event_type} event_hash does not recompute`);
@@ -1019,7 +1053,7 @@ export class MerchantAgentProtocolClient {
             const doc = event;
             this.checkDocumentVersion(doc, `lifecycle event ${event.event_type}`);
             const key = this.keyFor(discovery, doc, "lifecycle");
-            if (!verifyWithSigningKey(doc, key)) {
+            if (!verifyWithSigningKey(doc, key, "event")) {
                 throw new MerchantAgentProtocolVerificationError(`lifecycle event ${event.event_type} signature does not verify`);
             }
         }
@@ -1107,7 +1141,7 @@ export class MerchantAgentProtocolClient {
         }
         const discovery = await this.discover();
         const key = this.keyFor(discovery, quote, "quote");
-        if (!verifyWithSigningKey(quote, key)) {
+        if (!verifyWithSigningKey(quote, key, "quote")) {
             throw new MerchantAgentProtocolVerificationError("quote signature does not verify");
         }
         if (!hashesEqual(quote.commitment_hash, commitmentHash(quote))) {
@@ -1189,7 +1223,7 @@ export class MerchantAgentProtocolClient {
         }
         this.checkDocumentVersion(receipt, "receipt");
         const key = this.keyFor(discovery, receipt, "receipt");
-        if (!verifyWithSigningKey(receipt, key)) {
+        if (!verifyWithSigningKey(receipt, key, "receipt")) {
             throw new MerchantAgentProtocolVerificationError("receipt signature does not verify");
         }
         if (expectedCommitmentHash && !hashesEqual(receipt.commitment_hash, expectedCommitmentHash)) {

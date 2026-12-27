@@ -767,9 +767,11 @@
               "discovery",
               "quote",
               "receipt",
-              "event"
+              "event",
+              "grant"
             ],
-            "type": "string"
+            "type": "string",
+            "description": "Signing purpose restriction (cycle 23): absent means all purposes; present means only that document class verifies under this key (discovery document, quote, receipt incl. cancellation, lifecycle event, grant document). A verifier MUST refuse any other class, and MUST refuse unknown use values."
           },
           "valid_from": {
             "format": "date-time",
